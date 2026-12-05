@@ -136,7 +136,7 @@ function Workspace({sessionId,visible,client}){
     {settings&&<section className="rpc-panel" aria-label="上下文设置"><h2>本轮材料设置</h2><form onSubmit={event=>{event.preventDefault();void write('settings')}}>
       <label className="rpc-check"><input type="checkbox" checked={settings.value.enabled} disabled={saving} onChange={event=>editSetting('enabled',event.target.checked)}/>启用主动上下文</label>
       <div className="rpc-fields">{[['recentTurns','保留完整正文轮数',1000],['maxChars','材料字符预算',1000000],['maxSteps','GM 最大步骤',32]].map(([key,label,max])=><label key={key}>{label}<input type="number" min="1" max={max} required value={settings.value[key]} disabled={saving} onChange={event=>editSetting(key,event.target.value===''?'':Number(event.target.value))}/></label>)}</div>
-      <p className="rpc-help">轮数按已确认的正式叙事计算，不按工具消息计数。更早的正文默认使用事实摘要；缺少摘要时，在下次最终呈现前自动生成。查看与保存设置不会调用模型。</p>
+      <p className="rpc-help">轮数按已确认的正式叙事计算，不按工具消息计数。更早的正文默认使用事实摘要；缺少摘要时，在下次最终呈现前自动生成。材料字符预算是软目标，超出时保留完整正文、已选资料和作者注，不阻止写作。查看与保存设置不会调用模型。</p>
       <button type="submit" disabled={saving||!settings.dirty}>{saving?'正在保存…':'保存设置'}</button>
     </form></section>}
     {data&&<>

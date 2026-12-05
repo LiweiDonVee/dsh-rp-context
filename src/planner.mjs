@@ -19,8 +19,14 @@ function strings(value, name, limit = 64) {
   return value;
 }
 function decode(text) {
-  if (typeof text !== 'string' || text.length > 64000) fail('INVALID_RESPONSE', 'Model response must be bounded JSON');
-  try { return JSON.parse(text); } catch { fail('INVALID_RESPONSE', 'Model response must be JSON'); }
+  if (typeof text !== 'string') fail('INVALID_RESPONSE', 'Model response must be JSON');
+  let source = text.trim();
+  if (source.startsWith('```')) {
+    const fence = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/iu.exec(source);
+    if (!fence) fail('INVALID_RESPONSE', 'Model response must be a complete JSON fence');
+    source = fence[1];
+  }
+  try { return JSON.parse(source); } catch { fail('INVALID_RESPONSE', 'Model response must be JSON'); }
 }
 function decision(text) {
   const value = decode(text);
@@ -89,7 +95,6 @@ export function createPlanner({ store, callModel, resolveModels, publish } = {})
         let projected = buildHistory(withCache(), { recentTurns: settings.recentTurns, representations });
         const invoke = async (stage, system, payload) => {
           abort(signal);
-          if (JSON.stringify(payload).length > 64000) fail('INPUT_BUDGET', 'Exact model input exceeds the preparation input budget', 409);
           currentStage = `rp-context.${stage}`;
           await emit('running', { model: String(configs[stage].model ?? '').slice(0, 120) });
           const response = await callModel({ sessionId, stageId: currentStage, config: clone(configs[stage]), system, input: clone(payload), signal });
@@ -103,8 +108,7 @@ export function createPlanner({ store, callModel, resolveModels, publish } = {})
         let batch = [];
         for (const record of missing) {
           const source = { id: record.id, action: record.action, text: record.text, source: record.source };
-          if (JSON.stringify({ history: [source] }).length > 32000) fail('SUMMARY_BUDGET', `Narrative ${record.id} exceeds the exact summary input budget`, 409);
-          if (batch.length === 8 || JSON.stringify({ history: [...batch, source] }).length > 32000) {
+          if (batch.length && (batch.length === 8 || JSON.stringify({ history: [...batch, source] }).length > 32000)) {
             batches.push(batch);
             batch = [];
           }
@@ -169,7 +173,7 @@ export function createPlanner({ store, callModel, resolveModels, publish } = {})
         let searchResults = [];
         if (database) {
           const query = [packet.playerAction, packet.sceneInstruction, ...(Array.isArray(packet.visibleConsequences) ? packet.visibleConsequences : [packet.visibleConsequences])].filter(value => typeof value === 'string' && value.trim()).join('\n');
-          searchResults = [await search(query)];
+          await search(query);
         }
         let readEntries = [];
         let readHistory = [];
@@ -177,6 +181,25 @@ export function createPlanner({ store, callModel, resolveModels, publish } = {})
         let selectedIds = [];
         let notes = '';
         let unresolved = clone(view.unresolved);
+        const initial = { representations: clone(representations), projected: clone(projected), unresolved: clone(unresolved), ownerRepresentationIds: [...ownerRepresentationIds] };
+        const finish = async () => {
+          const entries = select(staged, selectedIds);
+          const guidance = [notes, ...(snapshot?.notes ?? []).map(note => typeof note === 'string' ? note : note.text), ...stagedNotes.map(note => typeof note === 'string' ? note : note.text), ...(authorNote ? [`Owner writing guidance (not established facts):\n${authorNote.text}`] : [])].filter(value => typeof value === 'string' && value.length).join('\n');
+          const materials = compileMaterials({ history: projected, databaseEntries: entries, notes: guidance, unresolved, maxChars: settings.maxChars });
+          let databaseRevision = snapshot?.revision;
+          const saved = await store.savePlan(sessionId, { representations, unresolved, historyProjection, historyRefs, ...(historyProjection === undefined ? {} : { ownerRepresentationIds: [...ownerRepresentationIds] }), expectedRevision: view.revision, anchor, beforeCommit: async () => {
+            abort(signal);
+            if (database) {
+              sameDatabase(await database.snapshot());
+              abort(signal);
+              if (operations.length) databaseRevision = (await database.commit({ operations: clone(operations), expectedRevision: snapshot.revision, signal })).revision;
+            }
+          } });
+          const recordedCandidates = candidateList(candidates).map(({ excerpt: _excerpt, ...item }) => item);
+          const result = freeze({ id, materials, candidates: recordedCandidates, ...(historyProjection ? { historyProjection } : {}), ...(authorNote ? { authorNote: { id: authorNote.id, version: authorNote.version, claimId: authorNote.claimedBy } } : {}), ...(database ? { database: { ...(v2 ? { binding: clone(snapshot.binding) } : { databaseId: snapshot.databaseId, version: snapshot.version }), revision: databaseRevision, entryRefs: entries.map(entry => v2 ? { ...clone(entry.ref), version: entry.version } : { id: entry.id, version: entry.version }) } } : {}), models: clone(models), steps: step, degraded: [...degraded], revision: saved.revision });
+          await emit('complete');
+          return result;
+        };
         for (step = 1; step <= settings.maxSteps; step++) {
           const enabled = staged.filter(entry => entry.mode !== 'disabled');
           const response = await invoke('prepare', prepareSystem, {
@@ -217,13 +240,14 @@ export function createPlanner({ store, callModel, resolveModels, publish } = {})
               if (!record) fail('INVALID_REFERENCE', 'History read refers to inactive source');
               return clone(record);
             });
-            nextSearchResults = [];
-            for (const query of next.search ?? []) nextSearchResults.push(await search(query, nextEntries));
+            if (next.search?.length && !database) fail('DATABASE_UNAVAILABLE', 'No database is bound');
           } catch (error) {
-            if (['REVISION_CONFLICT', 'CANCELLED'].includes(error.code)) throw error;
-            diagnostics = [{ code: String(error.code ?? 'INVALID_RESPONSE').slice(0, 80), message: 'Requested operation was rejected; correct the request within the remaining steps.' }];
+            if (!['INVALID_RESPONSE', 'INVALID_REFERENCE', 'INVALID_REPRESENTATION', 'MISSING_SUMMARY', 'DATABASE_UNAVAILABLE', 'INVALID_OPERATION', 'INVALID_DATA', 'DUPLICATE_ID', 'NOT_FOUND', 'DISABLED', 'READ_ONLY', 'REQUIRED', 'FACT_OWNER_REQUIRED'].includes(error.code)) throw error;
+            diagnostics = [{ code: error.code, message: 'Requested operation was rejected; correct the request within the remaining steps.' }];
             continue;
           }
+          nextSearchResults = [];
+          for (const query of next.search ?? []) nextSearchResults.push(await search(query, nextEntries));
           staged = nextEntries;
           stagedNotes.push(...appliedNotes);
           operations.push(...clone(next.databaseOperations ?? []));
@@ -237,25 +261,21 @@ export function createPlanner({ store, callModel, resolveModels, publish } = {})
           readHistory = nextReadHistory;
           searchResults = nextSearchResults;
           diagnostics = [];
-          if (!next.commit) continue;
-          const entries = select(staged, selectedIds);
-          const guidance = [notes, ...(snapshot?.notes ?? []).map(note => typeof note === 'string' ? note : note.text), ...stagedNotes.map(note => typeof note === 'string' ? note : note.text), ...(authorNote ? [`Owner writing guidance (not established facts):\n${authorNote.text}`] : [])].filter(value => typeof value === 'string' && value.length).join('\n');
-          const materials = compileMaterials({ history: projected, databaseEntries: entries, notes: guidance, unresolved, maxChars: settings.maxChars });
-          let databaseRevision = snapshot?.revision;
-          const saved = await store.savePlan(sessionId, { representations, unresolved, historyProjection, historyRefs, ...(historyProjection === undefined ? {} : { ownerRepresentationIds: [...ownerRepresentationIds] }), expectedRevision: view.revision, anchor, beforeCommit: async () => {
-            abort(signal);
-            if (database) {
-              sameDatabase(await database.snapshot());
-              abort(signal);
-              if (operations.length) databaseRevision = (await database.commit({ operations: clone(operations), expectedRevision: snapshot.revision, signal })).revision;
-            }
-          } });
-          const recordedCandidates = candidateList(candidates).map(({ excerpt: _excerpt, ...item }) => item);
-          const result = freeze({ id, materials, candidates: recordedCandidates, ...(historyProjection ? { historyProjection } : {}), ...(authorNote ? { authorNote: { id: authorNote.id, version: authorNote.version, claimId: authorNote.claimedBy } } : {}), ...(database ? { database: { ...(v2 ? { binding: clone(snapshot.binding) } : { databaseId: snapshot.databaseId, version: snapshot.version }), revision: databaseRevision, entryRefs: entries.map(entry => v2 ? { ...clone(entry.ref), version: entry.version } : { id: entry.id, version: entry.version }) } } : {}), models: clone(models), steps: step, degraded: [...degraded], revision: saved.revision });
-          await emit('complete');
-          return result;
+          if (next.commit) return await finish();
         }
-        fail('MAX_STEPS', 'Context preparation exhausted its step budget without committing valid material', 409);
+        staged = clone(snapshot?.entries ?? []);
+        stagedNotes = [];
+        operations.length = 0;
+        selectedIds = [];
+        notes = '';
+        representations = initial.representations;
+        projected = initial.projected;
+        unresolved = initial.unresolved;
+        ownerRepresentationIds.clear();
+        for (const historyId of initial.ownerRepresentationIds) ownerRepresentationIds.add(historyId);
+        degraded.add('SELECTION_INCOMPLETE');
+        step = settings.maxSteps;
+        return await finish();
       } catch (error) {
         if (authorNote) await store.presentationOutcome(sessionId, { presentationId: input.presentationId, claimId: authorNote.claimedBy, status: 'failed-before-freeze' });
         const cause = signal?.aborted && error.code !== 'CANCELLED' ? new ContextError('CANCELLED', 'Context preparation cancelled', 499) : error;

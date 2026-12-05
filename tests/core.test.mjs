@@ -50,12 +50,33 @@ test('material snapshots preserve exact prose and entries after inputs change', 
   assert.equal(Object.isFrozen(material.history[0].source), true);
   assert.equal(Object.isFrozen(material.entries[0]), true);
   assert.equal(material.chars, JSON.stringify(material).length);
+  assert.deepEqual(material.budget, { targetChars: 24000, overBy: 0 });
 });
 
-test('aggregate budget includes references and guidance and never drops required material', () => {
+test('aggregate soft budget includes references and guidance without dropping selected material', () => {
   assert.throws(() => compileMaterials({ history: buildHistory(history), maxChars: 100 }), { code: 'MISSING_SUMMARY' });
-  assert.throws(() => compileMaterials({ history: [], databaseEntries: [{ id: 'x', content: 'x', source: 'z'.repeat(200) }], maxChars: 150 }), { code: 'MATERIAL_BUDGET', status: 409 });
-  assert.throws(() => compileMaterials({ history: [], notes: 'x'.repeat(200), maxChars: 150 }), { code: 'MATERIAL_BUDGET' });
+  const entries = [{ id: 'x', content: 'x', source: 'z'.repeat(200), mode: 'required' }];
+  const material = compileMaterials({ history: [], databaseEntries: entries, notes: 'x'.repeat(200), maxChars: 150 });
+  assert.deepEqual(material.entries, entries);
+  assert.equal(material.guidance, 'x'.repeat(200));
+  assert.equal(material.chars, JSON.stringify(material).length);
+  assert.deepEqual(material.budget, { targetChars: 150, overBy: material.chars - 150 });
+  assert.equal(Object.isFrozen(material.budget), true);
+});
+
+test('12000 and 35000 character full narratives retain exact recent prose, selected sources and owner guidance', () => {
+  for (const length of [12000, 35000]) {
+    const text = '正文'.repeat(length / 2);
+    const projected = buildHistory([{ ...history[6], text }]);
+    const entries = [{ id: 'selected', content: 'Selected source', mode: 'auto' }, { id: 'required', content: 'Must remain', mode: 'required' }];
+    const material = compileMaterials({ history: projected, databaseEntries: entries, notes: 'Owner writing guidance: preserve the outcome.' });
+    assert.equal(material.history[0].content, text);
+    assert.deepEqual(material.recentProse, [text]);
+    assert.deepEqual(material.entries, entries);
+    assert.equal(material.guidance, 'Owner writing guidance: preserve the outcome.');
+    assert.equal(material.chars, JSON.stringify(material).length);
+    assert.deepEqual(material.budget, { targetChars: 24000, overBy: material.chars - 24000 });
+  }
 });
 
 test('settings validate positive bounded integers and reject unknown mutations', () => {

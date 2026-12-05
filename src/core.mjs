@@ -101,9 +101,11 @@ export function compileMaterials({ history, databaseEntries = [], notes = '', un
     if (item.needsSummary || (item.mode === 'summary' && !nonempty(item.content))) fail('MISSING_SUMMARY', `An actual summary is required for ${item.id}`, 409);
     return { id: item.id, mode: item.mode, content: item.content, source: sourceRef(item.source) };
   });
-  const material = JSON.parse(JSON.stringify({ history: projected, entries: databaseEntries, guidance: notes, unresolved, recentProse: history.filter(item => item.mode === 'full').map(item => item.content), chars: 0 }));
-  // chars includes the serialized chars field itself; settle its digit count.
-  while (material.chars !== JSON.stringify(material).length) material.chars = JSON.stringify(material).length;
-  if (material.chars > maxChars) fail('MATERIAL_BUDGET', `Required material needs ${material.chars} characters; budget is ${maxChars}`, 409);
+  const material = JSON.parse(JSON.stringify({ history: projected, entries: databaseEntries, guidance: notes, unresolved, recentProse: history.filter(item => item.mode === 'full').map(item => item.content), chars: 0, budget: { targetChars: maxChars, overBy: 0 } }));
+  // The selected projection is retained whole; the target reports size without blocking prose.
+  while (material.chars !== JSON.stringify(material).length) {
+    material.chars = JSON.stringify(material).length;
+    material.budget.overBy = Math.max(0, material.chars - maxChars);
+  }
   return freeze(material);
 }

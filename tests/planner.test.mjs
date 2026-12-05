@@ -99,6 +99,18 @@ test('shared model control overrides apply even without a provider or model over
   assert.equal(result.models.prepare.maxTokens,9000);
 });
 
+test('complete fenced JSON and responses above 64k retain literal data and model output controls', async t => {
+  const notes = 'x'.repeat(65000) + '<think>literal story data</think>';
+  const f = await fixture(t, [request => {
+    assert.equal(request.config.maxTokens, 2000);
+    return { text: '```json\n' + JSON.stringify({ notes, commit: true }) + '\n```' };
+  }]);
+  const result = await f.planner.prepare(f.input);
+  assert.equal(result.materials.guidance, notes);
+  assert.equal(result.models.prepare.maxTokens, 2000);
+  assert.equal(f.calls.length, 1);
+});
+
 test('base model is captured before asynchronous store and route resolution', async t => {
   let input;
   const f = await fixture(t,[{commit:true}],{resolveModels:async()=>{input.baseModel.model='changed';input.baseModel.maxTokens=7;return {}}});
@@ -120,6 +132,8 @@ test('candidate-outside search and exact entry reads select a required union', a
   const f = await fixture(t, [
     { search: ['secret location'], commit: false },
     request => {
+      assert.equal(request.input.searchResults[0].query, 'secret location');
+      assert.deepEqual(request.input.searchResults[0].candidates.map(item => item.id), ['outside', 'required']);
       assert.equal(request.input.searchResults[0].candidates[0].id, 'outside');
       return { text: JSON.stringify({ readEntries: ['outside'], commit: false }) };
     },
@@ -136,6 +150,55 @@ test('candidate-outside search and exact entry reads select a required union', a
   assert.equal(JSON.stringify(f.calls[0].input).includes('fact outside'), false);
   assert.deepEqual(result.database.entryRefs, [{ id: 'outside', version: 1 }, { id: 'required', version: 1 }]);
   assert.equal(result.database.version, 2);
+  assert.equal(db.commits.length, 0);
+});
+
+test('automatic discovery sends one copy of candidates when duplicated input would exceed 64k', async t => {
+  const entries = Array.from({ length: 64 }, (_, index) => entry(index === 0 ? 'near' : index === 63 ? 'required' : `entry-${index}`, {
+    title: `Synthetic title ${index} `.padEnd(160, 't'),
+    content: `synthetic-body-${index}:`.padEnd(600, 'x'),
+    keywords: ['synthetic keyword '.padEnd(80, 'k')],
+    tags: ['synthetic tag '.padEnd(80, 'g')],
+    ...(index === 63 ? { mode: 'required' } : {}),
+  }));
+  const db = database(entries);
+  db.facade.search = async () => ({ revision: 4, candidates: entries.slice(0, 20).map(item => ({ ...item, score: 1, reasons: ['keyword'] })), required: [entries[63]], degraded: [] });
+  const f = await fixture(t, [request => {
+    const payload = JSON.stringify(request.input);
+    const duplicatedLength = JSON.stringify({ ...request.input, searchResults: [{ query: 'Go near\nNight\nRain', candidates: request.input.candidates }] }).length;
+    assert.ok(duplicatedLength > 64000);
+    assert.ok(payload.length < 64000);
+    assert.deepEqual(request.input.searchResults, []);
+    assert.deepEqual(request.input.candidates.map(item => item.id), [...entries.slice(0, 20), entries[63]].map(item => item.id));
+    for (const item of request.input.candidates) assert.equal(payload.split(item.excerpt).length - 1, 1);
+    assert.equal(request.input.candidates[0].score, 1);
+    assert.deepEqual(request.input.candidates[0].reasons, ['keyword']);
+    t.diagnostic(`Synthetic first input: duplicated=${duplicatedLength}, deduplicated=${payload.length} UTF-16 code units`);
+    return { text: JSON.stringify({ selectedEntries: ['near'], commit: true }) };
+  }]);
+  const result = await f.planner.prepare({ ...f.input, database: db.facade });
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(result.materials.entries.map(item => item.id), ['near', 'required']);
+  assert.equal(result.models.prepare.maxTokens, 2000);
+  assert.equal(db.commits.length, 0);
+});
+
+test('prepare calls the model for exact input above 64k without changing selection or output controls', async t => {
+  const db = database([entry('near'), entry('required', { mode: 'required' })]);
+  const f = await fixture(t, [request => {
+    const length = JSON.stringify(request.input).length;
+    assert.ok(length > 64000);
+    assert.deepEqual(request.input.searchResults, []);
+    assert.deepEqual(request.input.candidates.map(item => item.id), ['near', 'required']);
+    assert.equal(request.config.maxTokens, 2000);
+    t.diagnostic(`Synthetic large input passed to callModel: ${length} UTF-16 code units`);
+    return { text: JSON.stringify({ selectedEntries: ['near'], commit: true }) };
+  }]);
+  const result = await f.planner.prepare({ ...f.input, story: { scene: 'Synthetic scene. '.repeat(4500) }, database: db.facade });
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].stageId, 'rp-context.prepare');
+  assert.deepEqual(result.materials.entries.map(item => item.id), ['near', 'required']);
+  assert.equal(result.models.prepare.maxTokens, 2000);
   assert.equal(db.commits.length, 0);
 });
 
@@ -208,32 +271,120 @@ test('missing actual summaries use bounded batches and a cache, never excerpts',
   assert.equal(f.calls.at(-1).input.history.some(item => item.id === 'h5'), false);
 });
 
-test('summary stage rejects wrong IDs and oversized records instead of inventing success', async t => {
+test('summary stage still rejects wrong IDs instead of inventing success', async t => {
   const f = await fixture(t, [{ summaries: [{ id: 'foreign', summary: 'Wrong' }] }]);
   await f.store.configure('s', { settings: { recentTurns: 1 }, expectedRevision: 0 });
   await assert.rejects(f.planner.prepare({ ...f.input, history: [narrative(0), narrative(1)] }), { code: 'INVALID_SUMMARY' });
-  const g = await fixture(t, []);
-  await g.store.configure('s', { settings: { recentTurns: 1 }, expectedRevision: 0 });
-  await assert.rejects(g.planner.prepare({ ...g.input, history: [narrative(0, { text: 'x'.repeat(40000) }), narrative(1)] }), { code: 'SUMMARY_BUDGET' });
-  assert.equal(g.calls.length, 0);
 });
 
-test('step exhaustion and malformed operations never yield partial materials or database writes', async t => {
+test('35000 character archived narratives summarize alone without empty batches or dropping current required material', async t => {
+  const archived = '归档正文。'.repeat(7000);
+  const current = '最近正文。'.repeat(7000);
+  const records = [narrative(0, { text: 's'.repeat(20000) }), narrative(1, { text: archived }), narrative(2), narrative(3, { text: current })];
+  const db = database([entry('near'), entry('required', { content: 'Must remain', mode: 'required' })]);
+  const makeSummaries = request => {
+    assert.equal(request.input.history.length, 1);
+    if (request.input.history[0].id === 'h1') assert.equal(request.input.history[0].text, archived);
+    return { text: '```json\n' + JSON.stringify({ summaries: request.input.history.map(item => ({ id: item.id, summary: `Actual summary for ${item.id}` })) }) + '\n```' };
+  };
+  const f = await fixture(t, [makeSummaries, makeSummaries, makeSummaries, { selectedEntries: ['near'], commit: true }]);
+  await f.store.configure('s', { settings: { recentTurns: 1 }, expectedRevision: 0 });
+  await f.store.setAuthorNote('s', { text: 'Keep this owner direction.', expectedRevision: 1 });
+  const result = await f.planner.prepare({ ...f.input, history: records, database: db.facade, presentationId: 'long-material' });
+  assert.deepEqual(f.calls.filter(call => call.stageId === 'rp-context.summarize').map(call => call.input.history.map(item => item.id)), [['h0'], ['h1'], ['h2']]);
+  assert.equal(result.materials.history[1].content, 'Actual summary for h1');
+  assert.equal(result.materials.history[3].content, current);
+  assert.deepEqual(result.materials.recentProse, [current]);
+  assert.deepEqual(result.materials.entries.map(item => item.id), ['near', 'required']);
+  assert.match(result.materials.guidance, /Keep this owner direction\./);
+  assert.equal(result.materials.budget.overBy, result.materials.chars - 24000);
+  assert.equal(records[1].text, archived);
+  assert.equal(records[3].text, current);
+  assert.equal(db.commits.length, 0);
+});
+
+test('step exhaustion falls back to original required material without staging model edits', async t => {
   const db = database([entry('near')]);
   const f = await fixture(t, [{ databaseOperations: [{ op: 'update', id: 'near', patch: { content: 'staged only' } }], commit: false }, { execute: 'script', commit: true }]);
   await f.store.configure('s', { settings: { maxSteps: 2 }, expectedRevision: 0 });
-  await assert.rejects(f.planner.prepare({ ...f.input, database: db.facade }), { code: 'MAX_STEPS', status: 409 });
+  const result = await f.planner.prepare({ ...f.input, database: db.facade });
+  assert.deepEqual(result.materials.entries, []);
+  assert.deepEqual(result.degraded, ['SELECTION_INCOMPLETE']);
+  assert.equal(result.steps, 2);
   assert.equal(db.commits.length, 0);
   assert.equal((await db.facade.snapshot()).entries[0].content, 'fact near');
-  assert.equal(f.events.at(-1).status, 'failed');
+  assert.equal(f.events.at(-1).status, 'complete');
 });
 
-test('aggregate material budget rejects before database commit', async t => {
+test('selection fallback discards uncommitted database history notes and unresolved changes while preserving owner guidance', async t => {
+  const db = database([entry('near'), entry('required', { mode: 'required' }), entry('hidden', { mode: 'disabled' })]);
+  const records = [narrative(0, { summary: 'Original summary' }), narrative(1)];
+  const f = await fixture(t, [
+    { databaseOperations: [{ op: 'update', id: 'near', patch: { content: 'Discard staged content' } }, { op: 'note', id: 'near', text: 'Discard staged note' }], historyOperations: [{ id: 'h0', mode: 'full' }], selectedEntries: ['near'], notes: 'Discard guidance', unresolved: ['Discard question'], commit: false },
+    () => ({ text: '```json\nunfinished' }),
+    { selectedEntries: ['hidden'], commit: true },
+  ]);
+  await f.store.configure('s', { settings: { recentTurns: 1, maxSteps: 3 }, expectedRevision: 0 });
+  await f.store.setAuthorNote('s', { text: 'Keep owner guidance.', expectedRevision: 1 });
+  const result = await f.planner.prepare({ ...f.input, database: db.facade, history: records, presentationId: 'fallback' });
+  assert.deepEqual(result.materials.entries.map(item => item.id), ['required']);
+  assert.equal(result.materials.history[0].mode, 'summary');
+  assert.equal(result.materials.history[0].content, 'Original summary');
+  assert.match(result.materials.guidance, /Keep owner guidance\./);
+  assert.equal(JSON.stringify(result.materials).includes('Discard'), false);
+  assert.deepEqual(result.materials.unresolved, []);
+  assert.equal(result.authorNote.claimId, 'fallback');
+  assert.equal(result.degraded.includes('SELECTION_INCOMPLETE'), true);
+  assert.equal(db.commits.length, 0);
+  const view = await f.store.view('s');
+  assert.deepEqual(view.representations, {});
+  assert.deepEqual(view.unresolved, []);
+  assert.equal(view.authorNote.status, 'claimed');
+});
+
+test('real search provider and unknown database failures remain errors instead of selection fallbacks', async t => {
+  for (const kind of ['search', 'provider', 'apply']) await t.test(kind, async inner => {
+    const db = database([entry('near')]);
+    const error = Object.assign(new Error(`Real ${kind} unavailable`), { code: 'UNAVAILABLE' });
+    if (kind === 'search') {
+      const original = db.facade.search;
+      let count = 0;
+      db.facade.search = input => ++count === 1 ? original(input) : Promise.reject(error);
+    }
+    if (kind === 'apply') db.facade.apply = () => { throw error; };
+    const f = await fixture(inner, [() => {
+      if (kind === 'provider') throw error;
+      return { text: JSON.stringify({ search: ['another query'], commit: false }) };
+    }]);
+    await assert.rejects(f.planner.prepare({ ...f.input, database: db.facade }), actual => actual === error);
+    assert.equal(db.commits.length, 0);
+    assert.equal(f.events.at(-1).status, 'failed');
+  });
+});
+
+test('selection fallback still rejects context and database changes before returning material', async t => {
+  for (const kind of ['context', 'database']) await t.test(kind, async inner => {
+    const db = database([entry('near')]);
+    const f = await fixture(inner, [async () => {
+      if (kind === 'context') await f.store.configure('s', { settings: { recentTurns: 4 }, expectedRevision: 1 });
+      else db.change();
+      return { text: JSON.stringify({ commit: false }) };
+    }]);
+    await f.store.configure('s', { settings: { maxSteps: 1 }, expectedRevision: 0 });
+    await assert.rejects(f.planner.prepare({ ...f.input, database: db.facade }), { code: 'REVISION_CONFLICT' });
+    assert.equal(db.commits.length, 0);
+  });
+});
+
+test('aggregate material soft budget preserves required entries and commits accepted operations once', async t => {
   const db = database([entry('near', { content: 'x'.repeat(1000), mode: 'required' })]);
   const f = await fixture(t, [{ databaseOperations: [{ op: 'update', id: 'near', patch: { notes: 'A note' } }], commit: true }]);
   await f.store.configure('s', { settings: { maxChars: 500 }, expectedRevision: 0 });
-  await assert.rejects(f.planner.prepare({ ...f.input, database: db.facade }), { code: 'MATERIAL_BUDGET', status: 409 });
-  assert.equal(db.commits.length, 0);
+  const result = await f.planner.prepare({ ...f.input, database: db.facade });
+  assert.equal(result.materials.entries[0].content, 'x'.repeat(1000));
+  assert.equal(result.materials.entries[0].notes, 'A note');
+  assert.deepEqual(result.materials.budget, { targetChars: 500, overBy: result.materials.chars - 500 });
+  assert.equal(db.commits.length, 1);
 });
 
 test('context and database revisions stop stale preparations before any write', async t => {
